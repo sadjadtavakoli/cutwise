@@ -4,10 +4,9 @@
   "description": "Lumber cut optimizer",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/"
+    "test": "node --test tests/*.js"
   },
   "dependencies": {
-    "glpk.js": "^5.0.0",
     "javascript-lp-solver": "^1.0.3"
   }
 }

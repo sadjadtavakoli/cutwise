@@ -7,17 +7,17 @@ Lumber purchase optimizer. Takes your project's bill of materials and available 
 1. Enter the pieces you need (dimensions, quantity, whether they can be glued)
 2. Enter available stock (or load presets for common lumber sizes)
 3. Click **Optimize**
-4. Get 3 solutions ranked by price, each showing a purchase list and cut assignments
+4. Get solutions ranked by price, each showing a purchase list and cut assignments
 
 ## Features
 
-- **2D guillotine cutting** — boards can be ripped and crosscut in both directions
-- **Edge glue-up support** — automatically combines narrower boards to make wider panels
+- **2D guillotine cutting** — boards can be ripped and crosscut
+- **Edge glue-up support** — combines narrower boards to make wider panels
 - **Multiple stock types** — dimensional lumber, hardwood (board-foot pricing), sheet goods
-- **ILP solver** — uses integer linear programming for provably optimal results
-- **Save/load** — projects and stock lists persist in localStorage
-- **Export/import** — JSON backup for moving between devices
-- **No server** — runs entirely in your browser, no data leaves your machine
+- **ILP solver** — integer linear programming for provably optimal results
+- **Visual cut diagrams** — SVG per-board layouts with hover highlighting
+- **Label scanner** — snap a lumber-yard tag to pre-fill a stock row (Tesseract OCR)
+- **Cloud save (optional)** — sign in with Google to sync projects and stock lists across devices (Firebase Firestore). Without sign-in the app still runs; project save/export require sign-in today (local-first mode is in progress).
 
 ## Usage
 
@@ -41,14 +41,11 @@ Set overage to 0 if you cut precisely and don't need trimming allowance.
 ## Running Tests
 
 ```bash
-node tests/test-models.js
-node tests/test-cost.js
-node tests/test-greedy.js
-node tests/test-optimizer.js
-node tests/test-storage.js
-node tests/test-ilp.js
+npm test
 ```
+
+(Equivalent to `node --test tests/*.js`.)
 
 ## Tech Stack
 
-Vanilla HTML + CSS + JS. No framework, no build step. Uses [javascript-lp-solver](https://github.com/nickmccurdy/javascript-lp-solver) for the ILP engine.
+Vanilla HTML + CSS + JS. No framework, no build step. Uses [javascript-lp-solver](https://github.com/nickmccurdy/javascript-lp-solver) for the ILP engine, [Firebase](https://firebase.google.com/) for optional cloud save, and [Tesseract.js](https://tesseract.projectnaptha.com/) for the label scanner.

@@ -7,6 +7,7 @@ import {
   readConstraints, setConstraints,
   renderResults, parsePastedPieces,
 } from './ui.js';
+import { signInWithGoogle, signOut, initAuth, onAuthStateChanged } from './auth.js';
 
 // --- State ---
 let currentStorage = null;
@@ -35,7 +36,6 @@ function hideSignInModal() {
 
 document.getElementById('btn-google-sign-in').addEventListener('click', async () => {
   try {
-    const { signInWithGoogle } = await import('./auth.js');
     await signInWithGoogle();
     hideSignInModal();
   } catch (e) {
@@ -52,7 +52,6 @@ document.getElementById('btn-modal-cancel').addEventListener('click', (e) => {
 // --- Sign out ---
 document.getElementById('btn-sign-out').addEventListener('click', async (e) => {
   e.preventDefault();
-  const { signOut } = await import('./auth.js');
   await signOut();
 });
 
@@ -352,16 +351,16 @@ importFile.addEventListener('change', async () => {
 });
 
 // --- Init ---
-function init() {
+async function init() {
   addPieceRow(piecesBody);
   addStockRow(stockBody);
 
-  import('./auth.js').then(async ({ initAuth, onAuthStateChanged }) => {
+  try {
     onAuthStateChanged(handleAuthStateChanged);
     await initAuth();
-  }).catch(() => {
+  } catch {
     console.warn('Firebase unavailable — running without cloud save');
-  });
+  }
 }
 
 init();

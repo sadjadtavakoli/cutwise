@@ -1,3 +1,5 @@
+import { renderDiagrams, wireAssignListHover } from './diagram.js';
+
 export function addPieceRow(tbody, piece = {}) {
   const tr = document.createElement('tr');
   tr.innerHTML = `
@@ -146,10 +148,8 @@ export function renderResults(container, results) {
     if (result.boards && result.boards.length > 0) {
       const diagramContainer = card.querySelector('.diagram-container');
       const assignList = card.querySelector('.assign-list');
-      import('./diagram.js').then(({ renderDiagrams, wireAssignListHover }) => {
-        renderDiagrams(diagramContainer, result.boards, assignList);
-        wireAssignListHover(assignList, diagramContainer);
-      });
+      renderDiagrams(diagramContainer, result.boards, assignList);
+      wireAssignListHover(assignList, diagramContainer);
     }
   });
 }

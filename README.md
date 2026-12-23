@@ -17,7 +17,10 @@ Lumber purchase optimizer. Takes your project's bill of materials and available 
 - **ILP solver** — integer linear programming for provably optimal results
 - **Visual cut diagrams** — SVG per-board layouts with hover highlighting
 - **Label scanner** — snap a lumber-yard tag to pre-fill a stock row (Tesseract OCR)
-- **Cloud save (optional)** — sign in with Google to sync projects and stock lists across devices (Firebase Firestore). Without sign-in the app still runs; project save/export require sign-in today (local-first mode is in progress).
+- **Local-first storage** — projects, stock lists, and settings save to `localStorage` the moment you click Save. The app works with no server and no sign-in, right in your browser.
+- **Optional cloud sync** — sign in with Google to mirror your data to Firestore. On sign-in, local and cloud reconcile bidirectionally (local wins on name conflicts). Writes land locally first and mirror to the cloud best-effort.
+- **Rotation + mixed-width glue-ups** — the ILP considers rotated placement for non-grain-sensitive pieces and enumerates glue-up recipes across available stock widths.
+- **Inventory (on-hand)** — mark boards you already own; the solver treats the first N as free.
 
 ## Usage
 

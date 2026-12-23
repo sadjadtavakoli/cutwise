@@ -8,10 +8,12 @@ import {
   renderResults, parsePastedPieces,
 } from './ui.js';
 import { signInWithGoogle, signOut, initAuth, onAuthStateChanged } from './auth.js';
+import { createStorage } from './storage.js';
+import { createCompoundStorage } from './compound-storage.js';
 
-// --- State ---
-let currentStorage = null;
-let pendingSaveAction = null;
+// --- Storage: local-first, cloud mirror is optional and attached on sign-in.
+const localDriver = createStorage(window.localStorage);
+const storage = createCompoundStorage(localDriver, null);
 
 const piecesBody = document.getElementById('needed-pieces-body');
 const stockBody = document.getElementById('stock-body');
@@ -24,15 +26,7 @@ const userIndicator = document.getElementById('user-indicator');
 const userAvatar = document.getElementById('user-avatar');
 const userName = document.getElementById('user-name');
 
-// --- Modal ---
-function showSignInModal(afterSignIn) {
-  pendingSaveAction = afterSignIn || null;
-  signInModal.hidden = false;
-}
-
-function hideSignInModal() {
-  signInModal.hidden = true;
-}
+function hideSignInModal() { signInModal.hidden = true; }
 
 document.getElementById('btn-google-sign-in').addEventListener('click', async () => {
   try {
@@ -45,7 +39,6 @@ document.getElementById('btn-google-sign-in').addEventListener('click', async ()
 
 document.getElementById('btn-modal-cancel').addEventListener('click', (e) => {
   e.preventDefault();
-  pendingSaveAction = null;
   hideSignInModal();
 });
 
@@ -59,43 +52,21 @@ document.getElementById('btn-sign-out').addEventListener('click', async (e) => {
 async function handleAuthStateChanged(user) {
   if (user) {
     const { createFirestoreStorage } = await import('./firestore-storage.js');
-    currentStorage = createFirestoreStorage(user.uid);
-
-    // Always close the sign-in modal on successful auth
+    await storage.setSecondary(createFirestoreStorage(user.uid));
     hideSignInModal();
-
     userAvatar.src = user.photoURL || '';
     userName.textContent = user.displayName || user.email || 'User';
     userIndicator.hidden = false;
-
-    await refreshProjectList();
-    await refreshStockList();
-
-    const savedConstraints = await currentStorage.loadConstraints();
-    if (savedConstraints) setConstraints(savedConstraints);
-
-    if (pendingSaveAction) {
-      const action = pendingSaveAction;
-      pendingSaveAction = null;
-      await action();
-    }
   } else {
-    currentStorage = null;
+    await storage.setSecondary(null);
     userIndicator.hidden = true;
     userAvatar.src = '';
     userName.textContent = '';
-
-    document.getElementById('project-select').innerHTML = '<option value="">— New project —</option>';
-    document.getElementById('stock-select').innerHTML = '<option value="">— New list —</option>';
   }
-}
-
-async function requireAuth(action) {
-  if (currentStorage) {
-    await action();
-  } else {
-    showSignInModal(action);
-  }
+  await refreshProjectList();
+  await refreshStockList();
+  const savedConstraints = await storage.loadConstraints();
+  if (savedConstraints) setConstraints(savedConstraints);
 }
 
 // --- Needed Pieces ---
@@ -169,11 +140,7 @@ const projectSelect = document.getElementById('project-select');
 const projectName = document.getElementById('project-name');
 
 async function refreshProjectList() {
-  if (!currentStorage) {
-    projectSelect.innerHTML = '<option value="">— New project —</option>';
-    return;
-  }
-  const names = await currentStorage.listProjects();
+  const names = await storage.listProjects();
   projectSelect.innerHTML = '<option value="">— New project —</option>';
   for (const name of names) {
     const opt = document.createElement('option');
@@ -183,37 +150,33 @@ async function refreshProjectList() {
   }
 }
 
-document.getElementById('btn-save-project').addEventListener('click', () => {
-  requireAuth(async () => {
-    const name = projectName.value.trim();
-    if (!name) { alert('Enter a project name'); return; }
-    const pieces = readPiecesFromTable(piecesBody);
-    await currentStorage.saveProject(name, { name, pieces });
-    await refreshProjectList();
-    projectSelect.value = name;
-  });
+document.getElementById('btn-save-project').addEventListener('click', async () => {
+  const name = projectName.value.trim();
+  if (!name) { alert('Enter a project name'); return; }
+  const pieces = readPiecesFromTable(piecesBody);
+  await storage.saveProject(name, { name, pieces });
+  await refreshProjectList();
+  projectSelect.value = name;
 });
 
 projectSelect.addEventListener('change', async () => {
   const name = projectSelect.value;
-  if (!name || !currentStorage) return;
-  const project = await currentStorage.loadProject(name);
+  if (!name) return;
+  const project = await storage.loadProject(name);
   if (!project) return;
   piecesBody.innerHTML = '';
   for (const p of project.pieces) addPieceRow(piecesBody, p);
   projectName.value = name;
 });
 
-document.getElementById('btn-delete-project').addEventListener('click', () => {
-  requireAuth(async () => {
-    const name = projectSelect.value;
-    if (!name) return;
-    if (!confirm(`Delete project "${name}"?`)) return;
-    await currentStorage.deleteProject(name);
-    await refreshProjectList();
-    piecesBody.innerHTML = '';
-    projectName.value = '';
-  });
+document.getElementById('btn-delete-project').addEventListener('click', async () => {
+  const name = projectSelect.value;
+  if (!name) return;
+  if (!confirm(`Delete project "${name}"?`)) return;
+  await storage.deleteProject(name);
+  await refreshProjectList();
+  piecesBody.innerHTML = '';
+  projectName.value = '';
 });
 
 // --- Stock list save/load ---
@@ -221,11 +184,7 @@ const stockSelect = document.getElementById('stock-select');
 const stockName = document.getElementById('stock-name');
 
 async function refreshStockList() {
-  if (!currentStorage) {
-    stockSelect.innerHTML = '<option value="">— New list —</option>';
-    return;
-  }
-  const names = await currentStorage.listStockLists();
+  const names = await storage.listStockLists();
   stockSelect.innerHTML = '<option value="">— New list —</option>';
   for (const name of names) {
     const opt = document.createElement('option');
@@ -235,41 +194,37 @@ async function refreshStockList() {
   }
 }
 
-document.getElementById('btn-save-stock').addEventListener('click', () => {
-  requireAuth(async () => {
-    const name = stockName.value.trim();
-    if (!name) { alert('Enter a stock list name'); return; }
-    const items = readStockFromTable(stockBody);
-    await currentStorage.saveStockList(name, { name, items });
-    await refreshStockList();
-    stockSelect.value = name;
-  });
+document.getElementById('btn-save-stock').addEventListener('click', async () => {
+  const name = stockName.value.trim();
+  if (!name) { alert('Enter a stock list name'); return; }
+  const items = readStockFromTable(stockBody);
+  await storage.saveStockList(name, { name, items });
+  await refreshStockList();
+  stockSelect.value = name;
 });
 
 stockSelect.addEventListener('change', async () => {
   const name = stockSelect.value;
-  if (!name || !currentStorage) return;
-  const list = await currentStorage.loadStockList(name);
+  if (!name) return;
+  const list = await storage.loadStockList(name);
   if (!list) return;
   stockBody.innerHTML = '';
   for (const item of list.items) addStockRow(stockBody, item);
   stockName.value = name;
 });
 
-document.getElementById('btn-delete-stock').addEventListener('click', () => {
-  requireAuth(async () => {
-    const name = stockSelect.value;
-    if (!name) return;
-    if (!confirm(`Delete stock list "${name}"?`)) return;
-    await currentStorage.deleteStockList(name);
-    await refreshStockList();
-    stockBody.innerHTML = '';
-    stockName.value = '';
-  });
+document.getElementById('btn-delete-stock').addEventListener('click', async () => {
+  const name = stockSelect.value;
+  if (!name) return;
+  if (!confirm(`Delete stock list "${name}"?`)) return;
+  await storage.deleteStockList(name);
+  await refreshStockList();
+  stockBody.innerHTML = '';
+  stockName.value = '';
 });
 
 // --- Optimize ---
-document.getElementById('btn-optimize').addEventListener('click', () => {
+document.getElementById('btn-optimize').addEventListener('click', async () => {
   const rawPieces = readPiecesFromTable(piecesBody);
   const rawStock = readStockFromTable(stockBody);
   const rawConstraints = readConstraints();
@@ -281,6 +236,7 @@ document.getElementById('btn-optimize').addEventListener('click', () => {
   const stock = rawStock.map(s => createStockItem(s));
   const constraints = createConstraints(rawConstraints);
 
+  await storage.saveConstraints(constraints);
   const results = optimize(pieces, stock, constraints);
 
   renderResults(resultsContainer, results);
@@ -290,21 +246,11 @@ document.getElementById('btn-optimize').addEventListener('click', () => {
 
 // --- Import/Export ---
 document.getElementById('btn-export').addEventListener('click', async () => {
-  if (!currentStorage) {
-    alert('Sign in to export your saved data');
-    return;
-  }
   const projects = {};
   const stockLists = {};
-  const names = await currentStorage.listProjects();
-  for (const name of names) {
-    projects[name] = await currentStorage.loadProject(name);
-  }
-  const stockNames = await currentStorage.listStockLists();
-  for (const name of stockNames) {
-    stockLists[name] = await currentStorage.loadStockList(name);
-  }
-  const constraints = await currentStorage.loadConstraints();
+  for (const name of await storage.listProjects()) projects[name] = await storage.loadProject(name);
+  for (const name of await storage.listStockLists()) stockLists[name] = await storage.loadStockList(name);
+  const constraints = await storage.loadConstraints();
   const data = JSON.stringify({ projects, stockLists, constraints }, null, 2);
   const blob = new Blob([data], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -316,29 +262,21 @@ document.getElementById('btn-export').addEventListener('click', async () => {
 });
 
 const importFile = document.getElementById('import-file');
-document.getElementById('btn-import').addEventListener('click', () => {
-  requireAuth(() => importFile.click());
-});
+document.getElementById('btn-import').addEventListener('click', () => importFile.click());
 importFile.addEventListener('change', async () => {
   const file = importFile.files[0];
-  if (!file || !currentStorage) return;
+  if (!file) return;
   const reader = new FileReader();
   reader.onload = async () => {
     try {
       const data = JSON.parse(reader.result);
       if (data.projects) {
-        for (const [name, project] of Object.entries(data.projects)) {
-          await currentStorage.saveProject(name, project);
-        }
+        for (const [name, project] of Object.entries(data.projects)) await storage.saveProject(name, project);
       }
       if (data.stockLists) {
-        for (const [name, stockList] of Object.entries(data.stockLists)) {
-          await currentStorage.saveStockList(name, stockList);
-        }
+        for (const [name, stockList] of Object.entries(data.stockLists)) await storage.saveStockList(name, stockList);
       }
-      if (data.constraints) {
-        await currentStorage.saveConstraints(data.constraints);
-      }
+      if (data.constraints) await storage.saveConstraints(data.constraints);
       await refreshProjectList();
       await refreshStockList();
       alert('Data imported successfully');
@@ -355,11 +293,18 @@ async function init() {
   addPieceRow(piecesBody);
   addStockRow(stockBody);
 
+  // Load local-first state so the app is useful immediately, before (and
+  // without) sign-in.
+  await refreshProjectList();
+  await refreshStockList();
+  const savedConstraints = await storage.loadConstraints();
+  if (savedConstraints) setConstraints(savedConstraints);
+
   try {
     onAuthStateChanged(handleAuthStateChanged);
     await initAuth();
   } catch {
-    console.warn('Firebase unavailable — running without cloud save');
+    console.warn('Firebase unavailable — running local-only');
   }
 }
 

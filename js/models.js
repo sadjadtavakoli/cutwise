@@ -14,14 +14,16 @@ export function createNeededPiece({ name = '', length, width, thickness, quantit
   return Object.freeze({ name, length, width, thickness, quantity, canGlueWidth, grainSensitive });
 }
 
-export function createStockItem({ name = '', type, length, width, thickness, price, quantity = null } = {}) {
+export function createStockItem({ name = '', type, length, width, thickness, price, quantity = null, onHand = 0 } = {}) {
   if (type == null) throw new Error('type is required');
   if (!VALID_STOCK_TYPES.includes(type)) throw new Error(`type must be one of: ${VALID_STOCK_TYPES.join(', ')}`);
   if (length == null) throw new Error('length is required');
   if (width == null) throw new Error('width is required');
   if (thickness == null) throw new Error('thickness is required');
   if (price == null) throw new Error('price is required');
-  return Object.freeze({ name, type, length, width, thickness, price, quantity });
+  if (!Number.isInteger(onHand) || onHand < 0) throw new Error('onHand must be a non-negative integer');
+  if (quantity !== null && onHand > quantity) throw new Error('onHand cannot exceed quantity');
+  return Object.freeze({ name, type, length, width, thickness, price, quantity, onHand });
 }
 
 export function createConstraints(overrides = {}) {

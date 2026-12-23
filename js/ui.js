@@ -66,6 +66,7 @@ export function buildStockRow(doc, stock = {}) {
   tr.appendChild(td(doc, input(doc, { type: 'number', className: 'stock-thickness', value: stock.thickness, step: 0.125, min: 0 })));
   tr.appendChild(td(doc, input(doc, { type: 'number', className: 'stock-price',     value: stock.price,     step: 0.01,  min: 0 })));
   tr.appendChild(td(doc, input(doc, { type: 'number', className: 'stock-qty',       value: stock.quantity ?? '', step: 1, min: 1, placeholder: '\u221e' })));
+  tr.appendChild(td(doc, input(doc, { type: 'number', className: 'stock-onhand',    value: stock.onHand ?? 0,    step: 1, min: 0, placeholder: '0' })));
   tr.appendChild(td(doc, removeButton(doc)));
   return tr;
 }
@@ -111,6 +112,8 @@ export function readStockFromTable(tbody) {
     const price = parseFloat(tr.querySelector('.stock-price').value);
     if (isNaN(length) || isNaN(width) || isNaN(thickness) || isNaN(price)) continue;
     const qtyVal = tr.querySelector('.stock-qty').value;
+    const onHandEl = tr.querySelector('.stock-onhand');
+    const onHandVal = onHandEl ? onHandEl.value : '';
     items.push({
       name: tr.querySelector('.stock-name').value.trim(),
       type: tr.querySelector('.stock-type').value,
@@ -119,6 +122,7 @@ export function readStockFromTable(tbody) {
       thickness,
       price,
       quantity: qtyVal ? parseInt(qtyVal) : null,
+      onHand: onHandVal ? parseInt(onHandVal) || 0 : 0,
     });
   }
   return items;
@@ -182,7 +186,8 @@ export function renderResultCard(doc, result, index) {
   purchaseUl.setAttribute('class', 'result-list');
   for (const p of result.purchases || []) {
     const li = doc.createElement('li');
-    li.textContent = `${p.quantity}\u00d7 ${p.stock.name}`;
+    const ownedTag = p.stock.isOwned ? ' (owned)' : '';
+    li.textContent = `${p.quantity}\u00d7 ${p.stock.name}${ownedTag}`;
     purchaseUl.appendChild(li);
   }
   card.appendChild(purchaseUl);

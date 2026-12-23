@@ -456,19 +456,22 @@ function solveILP(itemTypes, allPatterns, piecesMeta) {
     }
   }
 
-  // Stock quantity constraints
+  // Stock quantity constraints. Owned and paid variants of one stock share
+  // a name but have independent quantity caps, so the key includes the
+  // isOwned flag to keep them separate.
   const stockQty = new Map();
   for (let i = 0; i < allPatterns.length; i++) {
     const pat = allPatterns[i];
     if (pat.stock.quantity !== null) {
-      const key = pat.stock.name;
+      const key = `${pat.stock.name}::${pat.stock.isOwned ? 'own' : 'buy'}`;
       if (!stockQty.has(key)) stockQty.set(key, { max: pat.stock.quantity, indices: [] });
       stockQty.get(key).indices.push(i);
     }
   }
   for (const [key, entry] of stockQty) {
-    model.constraints[`sq_${key}`] = { max: entry.max };
-    for (const i of entry.indices) model.variables[`pat_${i}`][`sq_${key}`] = 1;
+    const safeKey = key.replace(/[^A-Za-z0-9_]/g, '_');
+    model.constraints[`sq_${safeKey}`] = { max: entry.max };
+    for (const i of entry.indices) model.variables[`pat_${i}`][`sq_${safeKey}`] = 1;
   }
 
   const result = solver.Solve(model);
@@ -600,18 +603,41 @@ function solutionKey(r) {
   return `${cents}::${pur}`;
 }
 
+// Split each stock with on-hand inventory into two "effective stocks":
+//   - an owned variant (price 0, quantity = onHand, marked isOwned)
+//   - a paid variant (original price, quantity reduced by onHand)
+// The optimiser then treats owned boards as free supply while still
+// respecting the overall quantity cap.
+function expandInventory(availableStock) {
+  const out = [];
+  for (const s of availableStock) {
+    const onHand = s.onHand || 0;
+    if (onHand > 0) {
+      out.push({ ...s, price: 0, quantity: onHand, isOwned: true });
+      if (s.quantity === null || s.quantity > onHand) {
+        out.push({ ...s, quantity: s.quantity === null ? null : s.quantity - onHand });
+      }
+    } else {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 export function ilpOptimize(neededPieces, availableStock, constraints) {
   const expanded = expandPieces(neededPieces);
   if (expanded.length === 0) {
     return [{ totalCost: 0, totalCuts: 0, purchases: [], assignments: [], unassigned: [], strategyName: 'Optimal', boards: [] }];
   }
 
+  const effectiveStock = expandInventory(availableStock);
+
   // Phase 1: item types + piece-level metadata
-  const { types: itemTypes, piecesMeta } = createItemTypes(neededPieces, availableStock, constraints);
+  const { types: itemTypes, piecesMeta } = createItemTypes(neededPieces, effectiveStock, constraints);
 
   // Phase 2: patterns
   const allPatterns = [];
-  for (const stock of availableStock) {
+  for (const stock of effectiveStock) {
     allPatterns.push(...generatePatterns(stock, itemTypes, constraints));
   }
 

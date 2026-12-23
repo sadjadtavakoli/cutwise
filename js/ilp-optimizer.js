@@ -1,6 +1,6 @@
 import solver from 'javascript-lp-solver';
 import { stockCost } from './cost.js';
-import { sameThickness, fits } from './geometry.js';
+import { sameThickness, sameDim, fits } from './geometry.js';
 
 /**
  * CutWise Optimizer — Cutting Stock ILP formulation
@@ -28,13 +28,22 @@ function expandPieces(pieces) {
 // PHASE 1: Create item types
 // ──────────────────────────────────────────────
 
+// Builds the item types the pattern generator will pack, plus piece-level
+// metadata the ILP uses to express demand as a piece-count — not a
+// type-count — so direct + rotated + strip orientations compete as
+// substitutes for the same piece instead of adding up as separate orders.
+//
+// Each piece gets its own pieceKey (p0, p1, ...) and its own demand
+// constraint of (qty * n) "strip-units", where n is strips-per-piece
+// (1 when no glue-up is emitted). Direct types contribute `n` strip-units
+// per unit packed (one direct board-section = one whole piece = n strips
+// worth); strip types contribute 1 each. The solver then picks whichever
+// orientation or glue-up plan is cheapest per piece produced.
 function createItemTypes(pieces, availableStock, constraints) {
   const { overageMargin, kerfWidth, minGlueStripWidth, maxGlueJoints } = constraints;
-  const types = []; // { name, width, length, demand, isDirect, piece (template) }
+  const types = [];
+  const piecesMeta = [];
 
-  // Can't key a Map by raw thickness: float-noise (0.1+0.2) would split a
-  // single real thickness into two buckets. Walk the stocks instead, using
-  // sameThickness so equivalent values coalesce.
   function maxStockWidthForThickness(t) {
     let max = 0;
     for (const s of availableStock) {
@@ -43,47 +52,62 @@ function createItemTypes(pieces, availableStock, constraints) {
     return max;
   }
 
-  // Group expanded pieces by (name, width, length, thickness) → same type
-  const typeMap = new Map();
-  for (const piece of pieces) {
+  for (let pIdx = 0; pIdx < pieces.length; pIdx++) {
+    const piece = pieces[pIdx];
+    const pieceKey = `pc${pIdx}`;
     const pw = piece.width + overageMargin;
     const pl = piece.length + overageMargin + kerfWidth;
     const maxW = maxStockWidthForThickness(piece.thickness);
 
+    // Will we emit a glue-up plan?
+    const needsGlue = piece.canGlueWidth && !fits(pw, maxW) && maxW >= minGlueStripWidth;
+    const nStrips = needsGlue ? Math.ceil(pw / maxW) : 0;
+    const glueValid = nStrips > 1 && nStrips - 1 <= maxGlueJoints;
+    const n = glueValid ? nStrips : 1;
+
+    piecesMeta.push({ pieceKey, piece, qty: piece.quantity, n });
+
+    // Direct (normal orientation).
     if (fits(pw, maxW)) {
-      // Direct fit
-      const key = `direct:${piece.name}:${pw}:${pl}:${piece.thickness}`;
-      if (typeMap.has(key)) {
-        typeMap.get(key).demand += piece.quantity;
-      } else {
-        typeMap.set(key, {
-          name: piece.name, width: pw, length: pl,
-          demand: piece.quantity, isDirect: true, isStrip: false,
-          piece, thickness: piece.thickness, stripCount: 0,
-        });
-      }
+      types.push({
+        name: piece.name, width: pw, length: pl, thickness: piece.thickness,
+        pieceKey, piece, isDirect: true, isStrip: false, rotated: false,
+        stripCount: 0, coeff: n,
+        // demand cap used by the pattern generator so it stops packing
+        // past what a single piece could ever absorb.
+        demand: piece.quantity,
+      });
     }
 
-    if (piece.canGlueWidth && !fits(pw, maxW) && maxW >= minGlueStripWidth) {
-      // Glue-up strips
-      const n = Math.ceil(pw / maxW);
-      if (n > 1 && n - 1 <= maxGlueJoints) {
-        const stripW = Math.ceil((pw / n) * 100) / 100;
-        const key = `strip:${piece.name}:${stripW}:${pl}:${piece.thickness}`;
-        if (typeMap.has(key)) {
-          typeMap.get(key).demand += piece.quantity * n;
-        } else {
-          typeMap.set(key, {
-            name: piece.name + '_strip', width: stripW, length: pl,
-            demand: piece.quantity * n, isDirect: false, isStrip: true,
-            piece, thickness: piece.thickness, stripCount: n,
-          });
-        }
-      }
+    // Direct (rotated 90°): swap L and W. Only if not grain-sensitive and
+    // the rotated form actually differs from the normal form (square-ish
+    // pieces don't need a duplicate type).
+    const rw = piece.length + overageMargin;
+    const rl = piece.width + overageMargin + kerfWidth;
+    const rotatedDifferent = !sameDim(pw, rw) || !sameDim(pl, rl);
+    if (!piece.grainSensitive && rotatedDifferent && fits(rw, maxW)) {
+      types.push({
+        name: piece.name, width: rw, length: rl, thickness: piece.thickness,
+        pieceKey, piece, isDirect: true, isStrip: false, rotated: true,
+        stripCount: 0, coeff: n,
+        demand: piece.quantity,
+      });
+    }
+
+    // Glue-up strips. The pattern generator caps packing at qty * n since
+    // that's the most a piece can ever absorb.
+    if (glueValid) {
+      const stripW = Math.ceil((pw / nStrips) * 100) / 100;
+      types.push({
+        name: piece.name + '_strip', width: stripW, length: pl, thickness: piece.thickness,
+        pieceKey, piece, isDirect: false, isStrip: true, rotated: false,
+        stripCount: nStrips, coeff: 1,
+        demand: piece.quantity * nStrips,
+      });
     }
   }
 
-  return [...typeMap.values()];
+  return { types, piecesMeta };
 }
 
 // ──────────────────────────────────────────────
@@ -298,17 +322,18 @@ function generatePatterns(stockItem, itemTypes, constraints) {
 // PHASE 3: ILP solver (small model!)
 // ──────────────────────────────────────────────
 
-function solveILP(itemTypes, allPatterns) {
-  if (itemTypes.length === 0) return { totalCost: 0, patterns: [] };
+function solveILP(itemTypes, allPatterns, piecesMeta) {
+  if (piecesMeta.length === 0) return { totalCost: 0, patterns: [] };
 
   const model = {
     optimize: 'cost', opType: 'min',
     constraints: {}, variables: {}, ints: {},
   };
 
-  // One constraint per item TYPE (not per individual item!)
-  for (let t = 0; t < itemTypes.length; t++) {
-    model.constraints[`type_${t}`] = { min: itemTypes[t].demand };
+  // Piece-level demand. Different orientations and glue-up plans for the
+  // same piece share this one constraint, so they compete as substitutes.
+  for (const m of piecesMeta) {
+    model.constraints[m.pieceKey] = { min: m.n * m.qty };
   }
 
   for (let i = 0; i < allPatterns.length; i++) {
@@ -322,7 +347,8 @@ function solveILP(itemTypes, allPatterns) {
 
     const variable = { cost: pat.cost + wastePenalty };
     for (const [ti, count] of pat.typeCounts) {
-      variable[`type_${ti}`] = count;
+      const t = itemTypes[ti];
+      variable[t.pieceKey] = (variable[t.pieceKey] || 0) + count * t.coeff;
     }
     model.variables[`p${i}`] = variable;
     model.ints[`p${i}`] = 1;
@@ -358,7 +384,7 @@ function solveILP(itemTypes, allPatterns) {
 // Output formatting
 // ──────────────────────────────────────────────
 
-function formatSolution(solution, itemTypes, expandedPieces, strategyName) {
+function formatSolution(solution, itemTypes, piecesMeta, expandedPieces, strategyName) {
   if (!solution || solution.patterns.length === 0) {
     return {
       totalCost: 0, totalCuts: 0, purchases: [], assignments: [],
@@ -370,8 +396,11 @@ function formatSolution(solution, itemTypes, expandedPieces, strategyName) {
   const purchaseMap = new Map();
   const boards = [];
 
-  // Track how many of each type have been assigned to actual pieces
-  const typeAssigned = new Map();
+  // Per-piece bookkeeping. `served` is in strip-units (direct = n per unit,
+  // strip = 1 per unit); `completed` is pieces done = floor(served / n).
+  const served = new Map();
+  const completed = new Map();
+  const metaByKey = new Map(piecesMeta.map(m => [m.pieceKey, m]));
 
   for (const pat of solution.patterns) {
     const key = `${pat.stock.name}::${pat.stock.price}`;
@@ -382,44 +411,71 @@ function formatSolution(solution, itemTypes, expandedPieces, strategyName) {
 
     for (const [ti, count] of pat.typeCounts) {
       const type = itemTypes[ti];
+      const meta = metaByKey.get(type.pieceKey);
       for (let c = 0; c < count; c++) {
-        const assigned = typeAssigned.get(ti) || 0;
-        if (assigned >= type.demand) continue; // excess (over-supply)
-        typeAssigned.set(ti, assigned + 1);
+        const done = completed.get(type.pieceKey) || 0;
+        if (done >= meta.qty) continue; // piece fully served already — excess
 
-        // Find the matching expanded piece
-        const pieceIdx = assigned; // which instance of this type
+        const prevServed = served.get(type.pieceKey) || 0;
+        const nowServed = prevServed + type.coeff;
+        served.set(type.pieceKey, nowServed);
 
-        boardEntry.pieces.push({
-          piece: type.piece,
-          rotated: false,
-          glueUp: type.isStrip ? { stripCount: type.stripCount } : null,
-          sections: [{ width: type.width, length: type.length }],
-        });
-
-        assignments.push({
-          neededPiece: type.piece,
-          sourceStock: pat.stock,
-          rotated: false,
-          glueUp: type.isStrip ? { stripCount: type.stripCount, stockUsed: pat.stock } : null,
-        });
+        if (type.isDirect) {
+          // One unit = one whole piece.
+          completed.set(type.pieceKey, done + 1);
+          boardEntry.pieces.push({
+            piece: type.piece,
+            rotated: type.rotated,
+            glueUp: null,
+            sections: [{ width: type.width, length: type.length }],
+          });
+          assignments.push({
+            neededPiece: type.piece,
+            sourceStock: pat.stock,
+            rotated: type.rotated,
+            glueUp: null,
+          });
+        } else {
+          // Strip: emit an assignment only when we cross a piece boundary.
+          const piecesNowDone = Math.floor(nowServed / meta.n);
+          boardEntry.pieces.push({
+            piece: type.piece,
+            rotated: false,
+            glueUp: { stripCount: meta.n },
+            sections: [{ width: type.width, length: type.length }],
+          });
+          if (piecesNowDone > done) {
+            completed.set(type.pieceKey, piecesNowDone);
+            assignments.push({
+              neededPiece: type.piece,
+              sourceStock: pat.stock,
+              rotated: false,
+              glueUp: { stripCount: meta.n, stockUsed: pat.stock },
+            });
+          }
+        }
       }
     }
     boards.push(boardEntry);
   }
 
-  // Find unassigned pieces
-  const assignedByName = new Map();
-  for (const a of assignments) {
-    const key = a.neededPiece.name;
-    assignedByName.set(key, (assignedByName.get(key) || 0) + 1);
+  // Unassigned: any piece-instance whose piece didn't hit its qty.
+  const stillNeeded = new Map();
+  for (const m of piecesMeta) {
+    const gap = m.qty - (completed.get(m.pieceKey) || 0);
+    if (gap > 0) stillNeeded.set(m.piece, (stillNeeded.get(m.piece) || 0) + gap);
   }
-
   const unassigned = [];
-  for (const piece of expandedPieces) {
-    const count = assignedByName.get(piece.name) || 0;
-    if (count <= 0) unassigned.push(piece);
-    else assignedByName.set(piece.name, count - 1);
+  for (const ep of expandedPieces) {
+    // Look up by piece-template identity (expanded pieces share .name / dims
+    // with the original but not reference; match on the triple).
+    for (const [tmpl, gap] of stillNeeded) {
+      if (gap > 0 && tmpl.name === ep.name && tmpl.length === ep.length && tmpl.width === ep.width && tmpl.thickness === ep.thickness) {
+        unassigned.push(ep);
+        stillNeeded.set(tmpl, gap - 1);
+        break;
+      }
+    }
   }
 
   return {
@@ -454,8 +510,8 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
     return [{ totalCost: 0, totalCuts: 0, purchases: [], assignments: [], unassigned: [], strategyName: 'Optimal', boards: [] }];
   }
 
-  // Phase 1: item types
-  const itemTypes = createItemTypes(neededPieces, availableStock, constraints);
+  // Phase 1: item types + piece-level metadata
+  const { types: itemTypes, piecesMeta } = createItemTypes(neededPieces, availableStock, constraints);
 
   // Phase 2: patterns
   const allPatterns = [];
@@ -464,7 +520,7 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
   }
 
   if (allPatterns.length === 0) {
-    return [formatSolution(null, itemTypes, expanded, 'No feasible solution')];
+    return [formatSolution(null, itemTypes, piecesMeta, expanded, 'No feasible solution')];
   }
 
   // Which item types are glue-up strips? Used by the "No glue-ups" strategy.
@@ -473,8 +529,8 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
 
   // Strategy 1: minimize cost outright.
   const optimalResult = formatSolution(
-    solveILP(itemTypes, allPatterns),
-    itemTypes, expanded, 'Optimal',
+    solveILP(itemTypes, allPatterns, piecesMeta),
+    itemTypes, piecesMeta, expanded, 'Optimal',
   );
 
   // Strategy 2: among equally good solutions, prefer fewer items packed
@@ -485,9 +541,9 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
     for (const [, c] of p.typeCounts) totalItems += c;
     return { ...p, origCost: p.cost, cost: p.cost - totalItems * 0.001 };
   });
-  const fewerSol = solveILP(itemTypes, fewerPats);
+  const fewerSol = solveILP(itemTypes, fewerPats, piecesMeta);
   if (fewerSol) fewerSol.totalCost = fewerSol.patterns.reduce((s, p) => s + (p.origCost ?? p.cost), 0);
-  const fewerResult = formatSolution(fewerSol, itemTypes, expanded, 'Fewer boards');
+  const fewerResult = formatSolution(fewerSol, itemTypes, piecesMeta, expanded, 'Fewer boards');
 
   // Strategy 3: cheapest solution that uses no glue-up strips. Dropped if
   //   infeasible (e.g. a piece can only be made via glue-up).
@@ -500,8 +556,8 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
       return true;
     });
     if (stripFreePats.length > 0) {
-      const sol = solveILP(itemTypes, stripFreePats);
-      if (sol) noGlueResult = formatSolution(sol, itemTypes, expanded, 'No glue-ups');
+      const sol = solveILP(itemTypes, stripFreePats, piecesMeta);
+      if (sol) noGlueResult = formatSolution(sol, itemTypes, piecesMeta, expanded, 'No glue-ups');
     }
   }
 

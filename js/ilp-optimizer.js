@@ -28,28 +28,92 @@ function expandPieces(pieces) {
 // PHASE 1: Create item types
 // ──────────────────────────────────────────────
 
-// Builds the item types the pattern generator will pack, plus piece-level
-// metadata the ILP uses to express demand as a piece-count — not a
-// type-count — so direct + rotated + strip orientations compete as
-// substitutes for the same piece instead of adding up as separate orders.
-//
-// Each piece gets its own pieceKey (p0, p1, ...) and its own demand
-// constraint of (qty * n) "strip-units", where n is strips-per-piece
-// (1 when no glue-up is emitted). Direct types contribute `n` strip-units
-// per unit packed (one direct board-section = one whole piece = n strips
-// worth); strip types contribute 1 each. The solver then picks whichever
-// orientation or glue-up plan is cheapest per piece produced.
+// Enumerate glue-up recipes that cover targetWidth given a set of candidate
+// strip widths. A recipe is a list of (width, count) with 2..maxStrips
+// strips total; its covered width minus kerfs between strips must reach
+// targetWidth. Recipes are returned sorted by strip count then total width;
+// a hard cap keeps the ILP small.
+function enumerateGlueRecipes(targetWidth, candidateWidths, maxStrips, kerf) {
+  const recipes = [];
+  const seen = new Set();
+  function addRecipe(selection, totalStrips, totalWidth) {
+    const sig = selection
+      .map(s => `${s.width.toFixed(4)}x${s.count}`)
+      .sort()
+      .join('|');
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    recipes.push({ selection: selection.map(s => ({ ...s })), totalStrips, totalWidth });
+  }
+  function recurse(idx, selection, totalStrips, totalWidth) {
+    if (totalStrips >= 2) {
+      const covered = totalWidth - (totalStrips - 1) * kerf;
+      if (covered + 1e-6 >= targetWidth) addRecipe(selection, totalStrips, totalWidth);
+    }
+    if (totalStrips >= maxStrips) return;
+    for (let i = idx; i < candidateWidths.length; i++) {
+      const w = candidateWidths[i];
+      const maxCountOfW = Math.min(
+        maxStrips - totalStrips,
+        Math.ceil(targetWidth / w) + 1,
+      );
+      for (let c = 1; c <= maxCountOfW; c++) {
+        selection.push({ width: w, count: c });
+        recurse(i + 1, selection, totalStrips + c, totalWidth + c * w);
+        selection.pop();
+      }
+    }
+  }
+  recurse(0, [], 0, 0);
+  recipes.sort((a, b) => a.totalStrips - b.totalStrips || a.totalWidth - b.totalWidth);
+  return recipes.slice(0, 32);
+}
+
+// Build the strip types that patterns pack, plus per-piece plans (direct,
+// rotated, or any of several glue-up recipes). The ILP later decides which
+// plan each piece uses and how many of each strip type patterns must
+// produce. Multiple pieces can share a strip type when their dimensions
+// line up.
 function createItemTypes(pieces, availableStock, constraints) {
   const { overageMargin, kerfWidth, minGlueStripWidth, maxGlueJoints } = constraints;
-  const types = [];
+  const stripTypes = []; // packable items
+  const stripKeyToIdx = new Map();
   const piecesMeta = [];
 
-  function maxStockWidthForThickness(t) {
-    let max = 0;
-    for (const s of availableStock) {
-      if (sameThickness(s.thickness, t) && s.width > max) max = s.width;
+  function findOrAddStripType(width, length, thickness, label, isStripCandidate, displayRotated = false) {
+    const key = `${width.toFixed(4)}|${length.toFixed(4)}|${thickness.toFixed(4)}`;
+    if (stripKeyToIdx.has(key)) {
+      const existing = stripTypes[stripKeyToIdx.get(key)];
+      // Upgrade display hints when reused: strip beats direct, rotated beats
+      // normal — so the diagram shows the most informative label.
+      if (isStripCandidate) existing.isStripCandidate = true;
+      if (displayRotated) existing.displayRotated = true;
+      return stripKeyToIdx.get(key);
     }
-    return max;
+    const idx = stripTypes.length;
+    stripTypes.push({
+      name: label, width, length, thickness,
+      isStripCandidate, displayRotated, demand: 0,
+      // Preserved for packer / diagram shape compatibility:
+      typeIdx: idx, piece: null, isStrip: isStripCandidate, stripCount: 0,
+    });
+    stripKeyToIdx.set(key, idx);
+    return idx;
+  }
+
+  function maxStockWidthFor(t) {
+    let m = 0;
+    for (const s of availableStock) {
+      if (sameThickness(s.thickness, t) && s.width > m) m = s.width;
+    }
+    return m;
+  }
+  function stockStripWidthsFor(t) {
+    const set = new Set();
+    for (const s of availableStock) {
+      if (sameThickness(s.thickness, t) && s.width >= minGlueStripWidth) set.add(s.width);
+    }
+    return [...set].sort((a, b) => a - b);
   }
 
   for (let pIdx = 0; pIdx < pieces.length; pIdx++) {
@@ -57,57 +121,77 @@ function createItemTypes(pieces, availableStock, constraints) {
     const pieceKey = `pc${pIdx}`;
     const pw = piece.width + overageMargin;
     const pl = piece.length + overageMargin + kerfWidth;
-    const maxW = maxStockWidthForThickness(piece.thickness);
+    const maxW = maxStockWidthFor(piece.thickness);
+    const plans = [];
 
-    // Will we emit a glue-up plan?
-    const needsGlue = piece.canGlueWidth && !fits(pw, maxW) && maxW >= minGlueStripWidth;
-    const nStrips = needsGlue ? Math.ceil(pw / maxW) : 0;
-    const glueValid = nStrips > 1 && nStrips - 1 <= maxGlueJoints;
-    const n = glueValid ? nStrips : 1;
-
-    piecesMeta.push({ pieceKey, piece, qty: piece.quantity, n });
-
-    // Direct (normal orientation).
+    // Plan: direct-normal
     if (fits(pw, maxW)) {
-      types.push({
-        name: piece.name, width: pw, length: pl, thickness: piece.thickness,
-        pieceKey, piece, isDirect: true, isStrip: false, rotated: false,
-        stripCount: 0, coeff: n,
-        // demand cap used by the pattern generator so it stops packing
-        // past what a single piece could ever absorb.
-        demand: piece.quantity,
+      const tIdx = findOrAddStripType(pw, pl, piece.thickness, piece.name, false);
+      stripTypes[tIdx].piece = stripTypes[tIdx].piece || piece;
+      plans.push({
+        planKey: `${pieceKey}__direct`,
+        rotated: false,
+        isGlue: false,
+        stripConsumption: new Map([[tIdx, 1]]),
       });
     }
 
-    // Direct (rotated 90°): swap L and W. Only if not grain-sensitive and
-    // the rotated form actually differs from the normal form (square-ish
-    // pieces don't need a duplicate type).
+    // Plan: direct-rotated (non-grain only, and only when rotated form differs)
     const rw = piece.length + overageMargin;
     const rl = piece.width + overageMargin + kerfWidth;
     const rotatedDifferent = !sameDim(pw, rw) || !sameDim(pl, rl);
     if (!piece.grainSensitive && rotatedDifferent && fits(rw, maxW)) {
-      types.push({
-        name: piece.name, width: rw, length: rl, thickness: piece.thickness,
-        pieceKey, piece, isDirect: true, isStrip: false, rotated: true,
-        stripCount: 0, coeff: n,
-        demand: piece.quantity,
+      const tIdx = findOrAddStripType(rw, rl, piece.thickness, piece.name, false, true);
+      stripTypes[tIdx].piece = stripTypes[tIdx].piece || piece;
+      plans.push({
+        planKey: `${pieceKey}__rotated`,
+        rotated: true,
+        isGlue: false,
+        stripConsumption: new Map([[tIdx, 1]]),
       });
     }
 
-    // Glue-up strips. The pattern generator caps packing at qty * n since
-    // that's the most a piece can ever absorb.
-    if (glueValid) {
-      const stripW = Math.ceil((pw / nStrips) * 100) / 100;
-      types.push({
-        name: piece.name + '_strip', width: stripW, length: pl, thickness: piece.thickness,
-        pieceKey, piece, isDirect: false, isStrip: true, rotated: false,
-        stripCount: nStrips, coeff: 1,
-        demand: piece.quantity * nStrips,
-      });
+    // Plans: glue-up recipes (single- and mixed-width)
+    if (piece.canGlueWidth) {
+      const widths = stockStripWidthsFor(piece.thickness);
+      const maxStrips = maxGlueJoints + 1;
+      const recipes = enumerateGlueRecipes(pw, widths, maxStrips, kerfWidth);
+      for (const r of recipes) {
+        const stripConsumption = new Map();
+        const stripWidths = [];
+        for (const { width, count } of r.selection) {
+          const tIdx = findOrAddStripType(width, pl, piece.thickness, piece.name + '_strip', true);
+          stripTypes[tIdx].piece = stripTypes[tIdx].piece || piece;
+          stripTypes[tIdx].stripCount = Math.max(stripTypes[tIdx].stripCount, r.totalStrips);
+          stripConsumption.set(tIdx, (stripConsumption.get(tIdx) || 0) + count);
+          for (let k = 0; k < count; k++) stripWidths.push(width);
+        }
+        const recipeSig = r.selection.map(s => `${s.width.toFixed(2)}x${s.count}`).join('-');
+        plans.push({
+          planKey: `${pieceKey}__glue_${recipeSig}`,
+          rotated: false,
+          isGlue: true,
+          stripConsumption,
+          stripWidths,
+          stripCount: r.totalStrips,
+        });
+      }
+    }
+
+    piecesMeta.push({ pieceKey, piece, qty: piece.quantity, plans });
+  }
+
+  // Set a per-type demand cap used by the pattern generator. Cap = max
+  // strips of this type any set of plans could ever need across all pieces.
+  for (const meta of piecesMeta) {
+    for (const plan of meta.plans) {
+      for (const [ti, count] of plan.stripConsumption) {
+        stripTypes[ti].demand += count * meta.qty;
+      }
     }
   }
 
-  return { types, piecesMeta };
+  return { types: stripTypes, piecesMeta };
 }
 
 // ──────────────────────────────────────────────
@@ -323,19 +407,23 @@ function generatePatterns(stockItem, itemTypes, constraints) {
 // ──────────────────────────────────────────────
 
 function solveILP(itemTypes, allPatterns, piecesMeta) {
-  if (piecesMeta.length === 0) return { totalCost: 0, patterns: [] };
+  if (piecesMeta.length === 0) return { totalCost: 0, patterns: [], planCounts: new Map() };
 
   const model = {
     optimize: 'cost', opType: 'min',
     constraints: {}, variables: {}, ints: {},
   };
 
-  // Piece-level demand. Different orientations and glue-up plans for the
-  // same piece share this one constraint, so they compete as substitutes.
+  // Piece demand: at least qty pieces must be produced for each piece.
   for (const m of piecesMeta) {
-    model.constraints[m.pieceKey] = { min: m.n * m.qty };
+    model.constraints[m.pieceKey] = { min: m.qty };
+  }
+  // Strip balance: strips produced by patterns >= strips consumed by plans.
+  for (let t = 0; t < itemTypes.length; t++) {
+    model.constraints[`type_${t}`] = { min: 0 };
   }
 
+  // Pattern variables — supply strips, carry cost.
   for (let i = 0; i < allPatterns.length; i++) {
     const pat = allPatterns[i];
     const boardArea = pat.stock.length * pat.stock.width;
@@ -347,11 +435,25 @@ function solveILP(itemTypes, allPatterns, piecesMeta) {
 
     const variable = { cost: pat.cost + wastePenalty };
     for (const [ti, count] of pat.typeCounts) {
-      const t = itemTypes[ti];
-      variable[t.pieceKey] = (variable[t.pieceKey] || 0) + count * t.coeff;
+      variable[`type_${ti}`] = (variable[`type_${ti}`] || 0) + count;
     }
-    model.variables[`p${i}`] = variable;
-    model.ints[`p${i}`] = 1;
+    model.variables[`pat_${i}`] = variable;
+    model.ints[`pat_${i}`] = 1;
+  }
+
+  // Plan variables — consume strips, contribute to piece demand, zero cost.
+  const planVarKeys = [];
+  for (const meta of piecesMeta) {
+    for (const plan of meta.plans) {
+      const variable = { cost: 0 };
+      variable[meta.pieceKey] = 1;
+      for (const [ti, count] of plan.stripConsumption) {
+        variable[`type_${ti}`] = (variable[`type_${ti}`] || 0) - count;
+      }
+      model.variables[plan.planKey] = variable;
+      model.ints[plan.planKey] = 1;
+      planVarKeys.push({ planKey: plan.planKey, meta, plan });
+    }
   }
 
   // Stock quantity constraints
@@ -366,18 +468,25 @@ function solveILP(itemTypes, allPatterns, piecesMeta) {
   }
   for (const [key, entry] of stockQty) {
     model.constraints[`sq_${key}`] = { max: entry.max };
-    for (const i of entry.indices) model.variables[`p${i}`][`sq_${key}`] = 1;
+    for (const i of entry.indices) model.variables[`pat_${i}`][`sq_${key}`] = 1;
   }
 
   const result = solver.Solve(model);
   if (!result.feasible) return null;
 
   const selected = [];
+  let patternCost = 0;
   for (let i = 0; i < allPatterns.length; i++) {
-    const count = result[`p${i}`] || 0;
+    const count = result[`pat_${i}`] || 0;
     for (let j = 0; j < count; j++) selected.push(allPatterns[i]);
+    if (count > 0) patternCost += count * allPatterns[i].cost;
   }
-  return { totalCost: result.result, patterns: selected };
+  const planCounts = new Map();
+  for (const { planKey, plan } of planVarKeys) {
+    const n = result[planKey] || 0;
+    if (n > 0) planCounts.set(planKey, { count: n, plan });
+  }
+  return { totalCost: patternCost, patterns: selected, planCounts };
 }
 
 // ──────────────────────────────────────────────
@@ -385,90 +494,77 @@ function solveILP(itemTypes, allPatterns, piecesMeta) {
 // ──────────────────────────────────────────────
 
 function formatSolution(solution, itemTypes, piecesMeta, expandedPieces, strategyName) {
-  if (!solution || solution.patterns.length === 0) {
+  if (!solution || (solution.patterns.length === 0 && (!solution.planCounts || solution.planCounts.size === 0))) {
     return {
       totalCost: 0, totalCuts: 0, purchases: [], assignments: [],
       unassigned: [...expandedPieces], strategyName, boards: [],
     };
   }
 
-  const assignments = [];
   const purchaseMap = new Map();
   const boards = [];
 
-  // Per-piece bookkeeping. `served` is in strip-units (direct = n per unit,
-  // strip = 1 per unit); `completed` is pieces done = floor(served / n).
-  const served = new Map();
-  const completed = new Map();
-  const metaByKey = new Map(piecesMeta.map(m => [m.pieceKey, m]));
-
+  // Patterns → boards + purchase list.
   for (const pat of solution.patterns) {
     const key = `${pat.stock.name}::${pat.stock.price}`;
     if (purchaseMap.has(key)) purchaseMap.get(key).quantity += 1;
     else purchaseMap.set(key, { stock: pat.stock, quantity: 1 });
 
     const boardEntry = { stock: pat.stock, pieces: [], layout: pat.layout || [] };
-
     for (const [ti, count] of pat.typeCounts) {
       const type = itemTypes[ti];
-      const meta = metaByKey.get(type.pieceKey);
       for (let c = 0; c < count; c++) {
-        const done = completed.get(type.pieceKey) || 0;
-        if (done >= meta.qty) continue; // piece fully served already — excess
-
-        const prevServed = served.get(type.pieceKey) || 0;
-        const nowServed = prevServed + type.coeff;
-        served.set(type.pieceKey, nowServed);
-
-        if (type.isDirect) {
-          // One unit = one whole piece.
-          completed.set(type.pieceKey, done + 1);
-          boardEntry.pieces.push({
-            piece: type.piece,
-            rotated: type.rotated,
-            glueUp: null,
-            sections: [{ width: type.width, length: type.length }],
-          });
-          assignments.push({
-            neededPiece: type.piece,
-            sourceStock: pat.stock,
-            rotated: type.rotated,
-            glueUp: null,
-          });
-        } else {
-          // Strip: emit an assignment only when we cross a piece boundary.
-          const piecesNowDone = Math.floor(nowServed / meta.n);
-          boardEntry.pieces.push({
-            piece: type.piece,
-            rotated: false,
-            glueUp: { stripCount: meta.n },
-            sections: [{ width: type.width, length: type.length }],
-          });
-          if (piecesNowDone > done) {
-            completed.set(type.pieceKey, piecesNowDone);
-            assignments.push({
-              neededPiece: type.piece,
-              sourceStock: pat.stock,
-              rotated: false,
-              glueUp: { stripCount: meta.n, stockUsed: pat.stock },
-            });
-          }
-        }
+        boardEntry.pieces.push({
+          piece: type.piece || { name: type.name, length: type.length, width: type.width, thickness: type.thickness },
+          rotated: !!type.displayRotated,
+          glueUp: type.isStripCandidate ? { stripCount: type.stripCount || 2 } : null,
+          sections: [{ width: type.width, length: type.length }],
+        });
       }
     }
     boards.push(boardEntry);
   }
 
-  // Unassigned: any piece-instance whose piece didn't hit its qty.
+  // Plans → assignments (one per piece served).
+  const assignments = [];
+  const completedByPiece = new Map();
+  if (solution.planCounts) {
+    for (const [, { count, plan }] of solution.planCounts) {
+      // Which piece does this plan serve?
+      const meta = piecesMeta.find(m => plan.planKey.startsWith(m.pieceKey + '__'));
+      if (!meta) continue;
+      for (let c = 0; c < count; c++) {
+        completedByPiece.set(meta.pieceKey, (completedByPiece.get(meta.pieceKey) || 0) + 1);
+        // Pick a representative stock for the assignment: the first stock whose
+        // board contributed a strip this plan consumes.
+        let sourceStock = null;
+        for (const ti of plan.stripConsumption.keys()) {
+          for (const b of boards) {
+            if (b.pieces.some(p => sameDim(p.sections[0].width, itemTypes[ti].width) && sameDim(p.sections[0].length, itemTypes[ti].length))) {
+              sourceStock = b.stock;
+              break;
+            }
+          }
+          if (sourceStock) break;
+        }
+        assignments.push({
+          neededPiece: meta.piece,
+          sourceStock: sourceStock || (boards[0] && boards[0].stock) || null,
+          rotated: plan.rotated,
+          glueUp: plan.isGlue ? { stripCount: plan.stripCount, stripWidths: plan.stripWidths, stockUsed: sourceStock } : null,
+        });
+      }
+    }
+  }
+
+  // Unassigned: any piece whose completed-count < qty.
   const stillNeeded = new Map();
   for (const m of piecesMeta) {
-    const gap = m.qty - (completed.get(m.pieceKey) || 0);
-    if (gap > 0) stillNeeded.set(m.piece, (stillNeeded.get(m.piece) || 0) + gap);
+    const gap = m.qty - (completedByPiece.get(m.pieceKey) || 0);
+    if (gap > 0) stillNeeded.set(m.piece, gap);
   }
   const unassigned = [];
   for (const ep of expandedPieces) {
-    // Look up by piece-template identity (expanded pieces share .name / dims
-    // with the original but not reference; match on the triple).
     for (const [tmpl, gap] of stillNeeded) {
       if (gap > 0 && tmpl.name === ep.name && tmpl.length === ep.length && tmpl.width === ep.width && tmpl.thickness === ep.thickness) {
         unassigned.push(ep);

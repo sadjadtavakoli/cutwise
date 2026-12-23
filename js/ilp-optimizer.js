@@ -1,5 +1,6 @@
 import solver from 'javascript-lp-solver';
 import { stockCost } from './cost.js';
+import { sameThickness, fits } from './geometry.js';
 
 /**
  * CutWise Optimizer — Cutting Stock ILP formulation
@@ -31,10 +32,15 @@ function createItemTypes(pieces, availableStock, constraints) {
   const { overageMargin, kerfWidth, minGlueStripWidth, maxGlueJoints } = constraints;
   const types = []; // { name, width, length, demand, isDirect, piece (template) }
 
-  const maxWidthByThickness = new Map();
-  for (const s of availableStock) {
-    const cur = maxWidthByThickness.get(s.thickness) || 0;
-    if (s.width > cur) maxWidthByThickness.set(s.thickness, s.width);
+  // Can't key a Map by raw thickness: float-noise (0.1+0.2) would split a
+  // single real thickness into two buckets. Walk the stocks instead, using
+  // sameThickness so equivalent values coalesce.
+  function maxStockWidthForThickness(t) {
+    let max = 0;
+    for (const s of availableStock) {
+      if (sameThickness(s.thickness, t) && s.width > max) max = s.width;
+    }
+    return max;
   }
 
   // Group expanded pieces by (name, width, length, thickness) → same type
@@ -42,9 +48,9 @@ function createItemTypes(pieces, availableStock, constraints) {
   for (const piece of pieces) {
     const pw = piece.width + overageMargin;
     const pl = piece.length + overageMargin + kerfWidth;
-    const maxW = maxWidthByThickness.get(piece.thickness) || 0;
+    const maxW = maxStockWidthForThickness(piece.thickness);
 
-    if (pw <= maxW + 0.001) {
+    if (fits(pw, maxW)) {
       // Direct fit
       const key = `direct:${piece.name}:${pw}:${pl}:${piece.thickness}`;
       if (typeMap.has(key)) {
@@ -58,7 +64,7 @@ function createItemTypes(pieces, availableStock, constraints) {
       }
     }
 
-    if (piece.canGlueWidth && pw > maxW && maxW >= minGlueStripWidth) {
+    if (piece.canGlueWidth && !fits(pw, maxW) && maxW >= minGlueStripWidth) {
       // Glue-up strips
       const n = Math.ceil(pw / maxW);
       if (n > 1 && n - 1 <= maxGlueJoints) {
@@ -99,9 +105,9 @@ function generatePatterns(stockItem, itemTypes, constraints) {
   // Filter compatible types
   const compatible = itemTypes
     .map((t, idx) => ({ ...t, typeIdx: idx }))
-    .filter(t => t.thickness === stockItem.thickness &&
-                 t.width <= boardW + 0.001 &&
-                 t.length <= boardL + 0.001);
+    .filter(t => sameThickness(t.thickness, stockItem.thickness) &&
+                 fits(t.width, boardW) &&
+                 fits(t.length, boardL));
 
   if (compatible.length === 0) return patterns;
 
@@ -141,8 +147,8 @@ function generatePatterns(stockItem, itemTypes, constraints) {
       if (currentCount >= t.demand) continue;
 
       for (const col of columns) {
-        if (col.width < t.width - 0.001) continue;
-        while (col.remaining >= t.length - 0.001 && (counts.get(t.typeIdx) || 0) < t.demand) {
+        if (!fits(t.width, col.width)) continue;
+        while (fits(t.length, col.remaining) && (counts.get(t.typeIdx) || 0) < t.demand) {
           col.remaining -= t.length;
           counts.set(t.typeIdx, (counts.get(t.typeIdx) || 0) + 1);
           col.items.push({ typeIdx: t.typeIdx, width: t.width, length: t.length, name: t.piece.name, isStrip: t.isStrip, stripCount: t.stripCount });
@@ -177,7 +183,7 @@ function generatePatterns(stockItem, itemTypes, constraints) {
       const w1 = colWidths[i], w2 = colWidths[j];
       const used1 = w1;
       const remain = boardW - w1 - kerfWidth;
-      if (remain < w2 - 0.001) continue;
+      if (!fits(w2, remain)) continue;
       const n2 = Math.floor((remain + kerfWidth) / (w2 + kerfWidth));
       if (n2 < 1) continue;
 
@@ -191,7 +197,7 @@ function generatePatterns(stockItem, itemTypes, constraints) {
 
       // Also try n1=n2's width, n2=w1 (reversed counts)
       const remain2 = boardW - w2 - kerfWidth;
-      if (remain2 >= w1 - 0.001) {
+      if (fits(w1, remain2)) {
         const n1r = Math.floor((remain2 + kerfWidth) / (w1 + kerfWidth));
         if (n1r >= 1) {
           for (const sortFn of SORTS) {
@@ -248,7 +254,7 @@ function generatePatterns(stockItem, itemTypes, constraints) {
         for (let jj = ii + 1; jj < colWidths.length && patterns.length < MAX_PATTERNS; jj++) {
           const w1 = colWidths[ii], w2 = colWidths[jj];
           const remain = boardW - w1 - kerfWidth;
-          if (remain < w2 - 0.001) continue;
+          if (!fits(w2, remain)) continue;
           const n2 = Math.floor((remain + kerfWidth) / (w2 + kerfWidth));
           if (n2 < 1) continue;
 
@@ -269,13 +275,13 @@ function generatePatterns(stockItem, itemTypes, constraints) {
   // Mode C: Single-type patterns
   for (const t of compatible) {
     for (const cw of colWidths) {
-      if (cw < t.width - 0.001) continue;
+      if (!fits(t.width, cw)) continue;
       const numCols = Math.floor((boardW + kerfWidth) / (cw + kerfWidth));
       if (numCols <= 0) continue;
       const cols = Array.from({ length: numCols }, () => ({ width: cw, remaining: boardL, items: [] }));
       const tc = new Map();
       for (const col of cols) {
-        while (col.remaining >= t.length - 0.001 && (tc.get(t.typeIdx) || 0) < t.demand) {
+        while (fits(t.length, col.remaining) && (tc.get(t.typeIdx) || 0) < t.demand) {
           col.remaining -= t.length;
           tc.set(t.typeIdx, (tc.get(t.typeIdx) || 0) + 1);
           col.items.push({ typeIdx: t.typeIdx, width: t.width, length: t.length, name: t.piece.name, isStrip: t.isStrip, stripCount: t.stripCount });

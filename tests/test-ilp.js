@@ -60,18 +60,18 @@ const constraints = createConstraints();
   console.log('Test 4 passed: 5 slats fit in 1 board');
 }
 
-// Test 5: Returns 3 results
+// Test 5: Returns 1..3 distinct results (no padding) with sane shape
 {
   const pieces = [createNeededPiece({ name: 'A', length: 24, width: 5, thickness: 0.75 })];
   const stock = [createStockItem({ name: '1x6', type: 'dimensional', length: 48, width: 5.5, thickness: 0.75, price: 5.00 })];
 
   const results = ilpOptimize(pieces, stock, constraints);
-  assert.equal(results.length, 3);
+  assert.ok(results.length >= 1 && results.length <= 3);
   for (const r of results) {
     assert.ok(typeof r.totalCost === 'number');
     assert.ok(typeof r.strategyName === 'string');
   }
-  console.log('Test 5 passed: returns 3 results');
+  console.log('Test 5 passed: returns 1..3 results');
 }
 
 // Test 6: Thickness mismatch — piece unassigned

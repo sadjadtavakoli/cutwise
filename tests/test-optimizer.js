@@ -4,7 +4,7 @@ import { createNeededPiece, createStockItem, createConstraints } from '../js/mod
 
 const constraints = createConstraints();
 
-// Returns 3 solutions sorted by cost
+// Returns 1..3 distinct solutions, sorted by cost ascending
 {
   const pieces = [
     createNeededPiece({ name: 'Shelf', length: 36, width: 10, thickness: 0.75, canGlueWidth: true }),
@@ -17,7 +17,7 @@ const constraints = createConstraints();
   ];
 
   const results = optimize(pieces, stock, constraints);
-  assert.equal(results.length, 3);
+  assert.ok(results.length >= 1 && results.length <= 3, '1..3 results');
 
   for (const r of results) {
     assert.ok(typeof r.totalCost === 'number');
@@ -28,17 +28,18 @@ const constraints = createConstraints();
     assert.ok(r.strategyName && typeof r.strategyName === 'string');
   }
 
-  assert.ok(results[0].totalCost <= results[1].totalCost);
-  assert.ok(results[1].totalCost <= results[2].totalCost);
+  for (let i = 1; i < results.length; i++) {
+    assert.ok(results[i - 1].totalCost <= results[i].totalCost + 1e-6, 'ascending by cost');
+  }
 }
 
-// All strategies produce results even with simple input
+// Simple project: at least one result (no padding to 3 required anymore)
 {
   const pieces = [createNeededPiece({ name: 'A', length: 24, width: 5, thickness: 0.75 })];
   const stock = [createStockItem({ name: '1x6', type: 'dimensional', length: 48, width: 5.5, thickness: 0.75, price: 5.00 })];
 
   const results = optimize(pieces, stock, constraints);
-  assert.equal(results.length, 3);
+  assert.ok(results.length >= 1 && results.length <= 3, 'simple: 1..3 results');
 }
 
 console.log('test-optimizer: all passed');

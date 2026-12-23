@@ -437,6 +437,17 @@ function formatSolution(solution, itemTypes, expandedPieces, strategyName) {
 // Main entry point
 // ──────────────────────────────────────────────
 
+// Signature for dedupe: round cost to the cent, sort purchases by name.
+// Two solutions that would show the user the same card merge into one.
+function solutionKey(r) {
+  const cents = Math.round(r.totalCost * 100);
+  const pur = [...r.purchases]
+    .map(p => `${p.quantity}x${p.stock.name}`)
+    .sort()
+    .join('|');
+  return `${cents}::${pur}`;
+}
+
 export function ilpOptimize(neededPieces, availableStock, constraints) {
   const expanded = expandPieces(neededPieces);
   if (expanded.length === 0) {
@@ -447,7 +458,7 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
   const itemTypes = createItemTypes(neededPieces, availableStock, constraints);
 
   // Phase 2: patterns
-  let allPatterns = [];
+  const allPatterns = [];
   for (const stock of availableStock) {
     allPatterns.push(...generatePatterns(stock, itemTypes, constraints));
   }
@@ -456,24 +467,55 @@ export function ilpOptimize(neededPieces, availableStock, constraints) {
     return [formatSolution(null, itemTypes, expanded, 'No feasible solution')];
   }
 
-  // Phase 3: solve
-  const solution = solveILP(itemTypes, allPatterns);
-  const result = formatSolution(solution, itemTypes, expanded, 'Optimal (ILP)');
+  // Which item types are glue-up strips? Used by the "No glue-ups" strategy.
+  const stripTypeIndices = new Set();
+  itemTypes.forEach((t, i) => { if (t.isStrip) stripTypeIndices.add(i); });
 
-  // Alt: fewer boards
+  // Strategy 1: minimize cost outright.
+  const optimalResult = formatSolution(
+    solveILP(itemTypes, allPatterns),
+    itemTypes, expanded, 'Optimal',
+  );
+
+  // Strategy 2: among equally good solutions, prefer fewer items packed
+  //   (i.e., fewer, larger pieces → fewer boards). Tiebreaker only; the
+  //   true cost is restored on the returned solution.
   const fewerPats = allPatterns.map(p => {
     let totalItems = 0;
     for (const [, c] of p.typeCounts) totalItems += c;
     return { ...p, origCost: p.cost, cost: p.cost - totalItems * 0.001 };
   });
   const fewerSol = solveILP(itemTypes, fewerPats);
-  if (fewerSol) fewerSol.totalCost = fewerSol.patterns.reduce((s, p) => s + (p.origCost || p.cost), 0);
+  if (fewerSol) fewerSol.totalCost = fewerSol.patterns.reduce((s, p) => s + (p.origCost ?? p.cost), 0);
   const fewerResult = formatSolution(fewerSol, itemTypes, expanded, 'Fewer boards');
 
-  const results = [result, fewerResult]
-    .filter(r => r.unassigned.length === 0 || r === result)
-    .sort((a, b) => a.totalCost - b.totalCost);
+  // Strategy 3: cheapest solution that uses no glue-up strips. Dropped if
+  //   infeasible (e.g. a piece can only be made via glue-up).
+  let noGlueResult = null;
+  if (stripTypeIndices.size > 0) {
+    const stripFreePats = allPatterns.filter(p => {
+      for (const ti of p.typeCounts.keys()) {
+        if (stripTypeIndices.has(ti)) return false;
+      }
+      return true;
+    });
+    if (stripFreePats.length > 0) {
+      const sol = solveILP(itemTypes, stripFreePats);
+      if (sol) noGlueResult = formatSolution(sol, itemTypes, expanded, 'No glue-ups');
+    }
+  }
 
-  while (results.length < 3) results.push(results[results.length - 1]);
-  return results.slice(0, 3);
+  // Combine, drop infeasibles beyond the primary, dedupe, sort.
+  const candidates = [optimalResult, fewerResult, noGlueResult].filter(Boolean);
+  const seen = new Set();
+  const results = [];
+  for (const r of candidates.sort((a, b) => a.totalCost - b.totalCost)) {
+    // Drop any infeasible alt — the primary stays so the user sees unassigned.
+    if (r !== optimalResult && r.unassigned.length > 0) continue;
+    const k = solutionKey(r);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    results.push(r);
+  }
+  return results;
 }
